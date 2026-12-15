@@ -184,6 +184,57 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+/// Accounting granules of this append-only slab allocator, not a driver
+/// page size or a physical residency quantum.
+#[derive(Debug)]
+#[allow(dead_code)] // Reported as a single structured tracing field.
+pub(crate) struct ProbeGranules {
+    pub(crate) heap_bytes: u64,
+    pub(crate) placement_alignment_bytes: u64,
+    pub(crate) max_placed_resource_bytes: u64,
+}
+
+/// Book/placement lease accounting only, not a census of live COM objects.
+/// A placed resource's private heap hold can outlive its placement lease;
+/// counters also include in-progress reservations. Standalone committed
+/// copies, other heaps and alias-pool members are not included.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProbeSample {
+    pub(crate) book_reserved_bytes: u64,
+    pub(crate) placed_lease_bytes: u64,
+    pub(crate) appendable_tail_bytes: Option<u64>,
+    /// Holes and sealed tails by the allocator's books only. This is not
+    /// a free, reusable, reclaimable, or physically resident count.
+    pub(crate) not_leased_not_appendable_bytes: Option<u64>,
+}
+
+fn probe_sample<H>(counts: &Counts, slabs: &Mutex<Slabs<H>>) -> ProbeSample {
+    // Only the already rate-limited memory probe calls this. Never wait
+    // for a placement or enter the driver to inspect a slab. The guard
+    // fixes the append cursor during the adjacent counter reads. Drops
+    // may still race without taking the lock, so the view is approximate.
+    let slab = slabs.try_lock().ok();
+    let before = counts.kept.load(Relaxed);
+    let placed_lease_bytes = counts.live.load(Relaxed);
+    let book_reserved_bytes = counts.kept.load(Relaxed);
+    let appendable_tail_bytes = slab.as_ref().and_then(|slab| {
+        slab.now.as_ref().map_or(Some(0), |now| HEAP.checked_sub(now.next))
+    });
+    let not_leased_not_appendable_bytes = appendable_tail_bytes
+        .filter(|_| before == book_reserved_bytes)
+        .and_then(|tail| book_reserved_bytes.checked_sub(placed_lease_bytes)?.checked_sub(tail));
+    ProbeSample { book_reserved_bytes, placed_lease_bytes, appendable_tail_bytes, not_leased_not_appendable_bytes }
+}
+
+/// Card then PC. Reuses all existing counters; there's no allocation-path
+/// accounting change, and no work until an opted-in probe takes a sample.
+pub(crate) fn pressure_probe() -> (ProbeGranules, [ProbeSample; 2]) {
+    (
+        ProbeGranules { heap_bytes: HEAP, placement_alignment_bytes: ALIGN, max_placed_resource_bytes: LARGEST },
+        [probe_sample(&COUNTS, &SLABS), probe_sample(&SHARED_COUNTS, &SHARED)],
+    )
+}
+
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -282,6 +333,89 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    #[test]
+    fn probe_separates_appended_hole_current_tail_and_live_leases() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: 0, placed_lease_bytes: 0,
+            appendable_tail_bytes: Some(0), not_leased_not_appendable_bytes: Some(0),
+        });
+        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        let live = place_owned(&slabs, ALIGN + 1, true, || unreachable!()).unwrap();
+        drop(old);
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: HEAP, placed_lease_bytes: 2 * ALIGN,
+            appendable_tail_bytes: Some(HEAP - 3 * ALIGN),
+            not_leased_not_appendable_bytes: Some(ALIGN),
+        });
+        drop(live);
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: HEAP, placed_lease_bytes: 0,
+            appendable_tail_bytes: Some(HEAP - 3 * ALIGN),
+            not_leased_not_appendable_bytes: Some(3 * ALIGN),
+        });
+    }
+
+    #[test]
+    fn probe_sealed_tail_not_appendable_and_not_counted_after_book_drop() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        // Force rotation while the first book still has a lease.
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: 2 * HEAP, placed_lease_bytes: 2 * ALIGN,
+            appendable_tail_bytes: Some(HEAP - ALIGN),
+            not_leased_not_appendable_bytes: Some(HEAP - ALIGN),
+        });
+        drop(old);
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: HEAP, placed_lease_bytes: ALIGN,
+            appendable_tail_bytes: Some(HEAP - ALIGN),
+            not_leased_not_appendable_bytes: Some(0),
+        });
+        drop(new);
+    }
+
+    #[test]
+    fn probe_does_not_wait_and_declines_inconsistent_derived_bytes() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let live = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        let guard = slabs.lock().unwrap();
+        assert_eq!(probe_sample(c, &slabs), ProbeSample {
+            book_reserved_bytes: HEAP, placed_lease_bytes: ALIGN,
+            appendable_tail_bytes: None, not_leased_not_appendable_bytes: None,
+        });
+        drop(guard);
+        // Stand in for a non-transactional observation; never wrap or
+        // manufacture an exact zero when lease + appendable exceed books.
+        c.live.store(2 * ALIGN, Relaxed);
+        assert_eq!(probe_sample(c, &slabs).not_leased_not_appendable_bytes, None);
+        c.live.store(ALIGN, Relaxed);
+        drop(live);
+    }
+
+    #[test]
+    fn probe_is_not_a_com_residency_or_committed_buffer_account() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        assert!(place_owned(&slabs, LARGEST + ALIGN, true, || unreachable!()).is_none());
+        assert_eq!(probe_sample(c, &slabs).book_reserved_bytes, 0);
+        let (held_heap, _, placed) = place_owned(&slabs, ALIGN, true, || Some(Arc::new(1))).unwrap();
+        let observed = Arc::downgrade(&held_heap);
+        drop(placed);
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        // A stand-in for the extra private heap reference from a resource.
+        assert_eq!(probe_sample(c, &slabs).book_reserved_bytes, 0);
+        assert!(observed.upgrade().is_some());
+        drop(held_heap);
+        assert!(observed.upgrade().is_none());
     }
 
     #[test]

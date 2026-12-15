@@ -40,6 +40,9 @@ fn sample(ticket: early_nr_clock::Ticket) {
         crate::shadow::MAPPED.each_ref().map(|n| n.load(Ordering::Relaxed));
     let [scratch_made, scratch_bytes] =
         crate::host::SCRATCH_ON_CARD.each_ref().map(|n| n.load(Ordering::Relaxed));
+    // Separately charged subset of Copies. These are book/lease gauges,
+    // not another pool or an amount available to reclaim.
+    let (copy_slab_granules, [copy_slab_card, copy_slab_pc]) = crate::ownedslab::pressure_probe();
     let asked = super::ASKED.load(Ordering::Relaxed);
     let effective = groups.map(|[local, _]| if asked == 0 { local[0] } else { local[0].min(asked) });
     let mb = |bytes: u64| bytes >> 20;
@@ -75,6 +78,9 @@ fn sample(ticket: early_nr_clock::Ticket) {
         gpu_upload_window_shader_write_declarations_lifetime = window_shader_writes,
         gpu_upload_scratch_created_lifetime = scratch_made,
         gpu_upload_scratch_requested_bytes_lifetime = scratch_bytes,
+        copy_slab_granules = ?copy_slab_granules,
+        copy_slab_card = ?copy_slab_card,
+        copy_slab_pc = ?copy_slab_pc,
         "early post-NR memory sample; DXGI process and layer accounting, not NVML or dedicated NGX bytes",
     );
 }
