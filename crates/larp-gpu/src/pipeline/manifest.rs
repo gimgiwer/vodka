@@ -202,6 +202,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
+    // Shadow estimate only; the rendered layout is unchanged.
+    "LARP_ALIAS_PACK_STRICT_PROBE",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",

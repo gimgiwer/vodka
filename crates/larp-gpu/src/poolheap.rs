@@ -92,6 +92,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+mod alias_strict;
+
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
@@ -891,6 +893,46 @@ fn try_layout(
             there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
         (top.next_multiple_of(alignment), alignment)
     };
+    // Diagnostic only. Work on copied records, never publish candidate
+    // offsets or let them affect the real heap's budget check or creation.
+    if limit_overlap
+        && std::env::var_os("LARP_ALIAS_PACK_STRICT_PROBE").is_some_and(|v| v == "1")
+    {
+        let items: Vec<_> = ones.iter().map(|o| alias_strict::Item {
+            size: o.size, alignment: o.alignment, heap: o.heap,
+        }).collect();
+        let base: Vec<Vec<_>> = placed.iter().map(|heap| {
+            heap.iter().map(|&(from, to, member)| alias_strict::Span { from, to, member }).collect()
+        }).collect();
+        let alignments: Vec<u64> = placed.iter().map(|heap| heap_size(heap).1).collect();
+        if let Some(plan) = alias_strict::strict_plan(&items, &base, &alignments, PAGE as u64) {
+            for (heap, (candidate, metrics)) in plan.heaps.iter().zip(&plan.metrics).enumerate() {
+                let draft: Vec<_> = candidate.iter().map(|p| (p.from, p.to, p.member)).collect();
+                let (measured_old, old_alignment) = heap_size(&placed[heap]);
+                let (measured_draft, draft_alignment) = heap_size(&draft);
+                if (measured_old, measured_draft, old_alignment)
+                    != (metrics.baseline, metrics.strict, draft_alignment)
+                {
+                    tracing::warn!(heap, "alias pool: strict shadow probe sizing mismatch; ignoring estimate");
+                    continue;
+                }
+                let moved = candidate.iter().filter(|p| offsets[p.member] != p.from).count();
+                tracing::info!(
+                    heap,
+                    baseline_bytes = measured_old,
+                    candidate_bytes = measured_draft,
+                    saving_bytes = measured_old - measured_draft,
+                    upper_bound_saving_bytes = measured_old - metrics.rounded_union_floor,
+                    components = metrics.components,
+                    largest_component_bytes = metrics.largest_extent,
+                    moved,
+                    "alias pool: strict shadow packing; baseline remains selected",
+                );
+            }
+        } else {
+            tracing::warn!("alias pool: strict shadow probe refused a malformed or unrepresentable layout");
+        }
+    }
     let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
     if protected_bytes != 0 && policy.automatic {
         let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
