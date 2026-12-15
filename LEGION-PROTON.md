@@ -19,3 +19,20 @@ This branch keeps the experimental geometry overflow and memory diagnostics opt-
 In isolated testing on one RTX 5060 Laptop configuration, direct NGX FG ×2 and signed Neural Rendering both ran at lower output sizes. At 1920×1200 DLSS Performance the result was about 30 engine / 60 app present FPS in a short stationary interval and 24 / 46 during motion. At 2560×1600 DLSS Ultra Performance, a later no-FG run reached a controllable room at about 23 / 23 FPS during short motion. Other native-size runs had a GPU virtual-address mapping fault. **There is no validated stable 2560×1600 Quality + FG profile.** App presents from a virtual display do not measure physical scanout or input-to-photon latency.
 
 Keep experiments separate from existing game data and drivers. Prefer upstream for normal use.
+
+## Summarizing local diagnostics
+
+The standalone Rust tools use only the standard library. They read an existing log; they don't start or change VODKA. From the repository root on Linux:
+
+```sh
+out=$(mktemp -d)
+rustc --edition=2024 -O tools/copy-slab-summary.rs -o "$out/copy-slab-summary"
+rustc --edition=2024 -O tools/card-times.rs -o "$out/card-times"
+"$out/copy-slab-summary" /path/to/your/run.log
+"$out/card-times" /path/to/your/run.log
+```
+
+- `copy-slab-summary` reads allocator samples from `LARP_NR_EARLY_MEM_PROBE=90` (or `=1` for the shorter probe). Add `START_MS END_MS` to select an inclusive window relative to the first successful NR evaluation. The accounting remainder is **not** reclaimable VRAM.
+- `card-times` reads `LARP_CARD_TIMES=1` timing reports. Add `UTC_FROM UTC_TO` in ISO 8601 with a `Z` suffix to select whole report intervals. Queues and reported gaps can overlap. A gap tagged as behind a copy queue is **not** a measurement of fence wait time.
+
+Use the same scene and logging settings when comparing reports. Keep raw logs private and review report contents before sharing.
