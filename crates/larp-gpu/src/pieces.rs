@@ -921,7 +921,16 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone()?;
+    // An occupied virtual slot is wider than its committed backing when
+    // using small blocks, and the final slot of an own buffer can be
+    // partial too. Callers with sizeless root descriptors can form a GPU
+    // address from this answer without otherwise checking its upper bound.
+    if shadow.offset_in(address).is_none() {
+        static SAID_UNBACKED: std::sync::Once = std::sync::Once::new();
+        said_once(&SAID_UNBACKED, "pieces: rejected an address outside its GPU backing (said once)");
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -932,7 +941,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             p.bound = true;
         }
     }
-    shadow
+    Some(shadow)
 }
 
 /// Diagnostics: an address of the arena reached the card with no piece
