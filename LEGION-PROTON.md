@@ -5,10 +5,10 @@ This is a **source-only experiment**, not a stable release or a replacement for 
 ## Credits and history
 
 - [Upstream VODKA](https://github.com/skuza-oss/vodka) and its contributors. The upstream GPL license and notices remain in place.
-- [PR #2425](https://github.com/skuza-oss/vodka/pull/2425), direct NGX frame generation for Wine/Proton, is merged with the original `30997408b7797efa589f8cae27b4643b756dbe80` and `277e1afcc8a1e58364c4d13e2dfb34336d483e3b` commits in this branch's ancestry.
-- The opt-in streamed view-age experiment adapts the relevant part of [PR #2424](https://github.com/skuza-oss/vodka/pull/2424); it is not the complete PR.
-- The configurable committed-geometry block size adapts part of [PR #1146](https://github.com/skuza-oss/vodka/pull/1146), keeping the existing virtual stride. The local geometry overflow experiment is a separate change.
-- The earlier [PR #2531](https://github.com/skuza-oss/vodka/pull/2531) is related work on Proton Neural Rendering. This branch's signed-NGX opt-in is a separate commit and is not a merge of that PR.
+- [NoFilterA1's PR #2425](https://github.com/skuza-oss/vodka/pull/2425), direct NGX frame generation for Wine/Proton, is merged with the original [`30997408`](https://github.com/gimgiwer/vodka/commit/30997408b7797efa589f8cae27b4643b756dbe80) and [`277e1afc`](https://github.com/gimgiwer/vodka/commit/277e1afcc8a1e58364c4d13e2dfb34336d483e3b) commits in this branch's ancestry.
+- The opt-in streamed view-age experiment adapts the relevant part of [XmYx's PR #2424](https://github.com/skuza-oss/vodka/pull/2424); it is not the complete PR. [Original source ref](https://github.com/gimgiwer/vodka/tree/credits/pr-2424).
+- The configurable committed-geometry block size adapts part of [theolindqvistcode's PR #1146](https://github.com/skuza-oss/vodka/pull/1146), keeping the existing virtual stride. The local geometry overflow experiment is a separate change. [Original source ref](https://github.com/gimgiwer/vodka/tree/credits/pr-1146).
+- [amazedturnip's PR #2531](https://github.com/skuza-oss/vodka/pull/2531) adds live Neural Rendering style, strength, detail, and preset controls. It does not enable NR under Proton. This branch's signed-NGX opt-in is separate; #2531 is not merged here. [Original source ref](https://github.com/gimgiwer/vodka/tree/credits/pr-2531).
 
 ## Building and interpreting results
 
