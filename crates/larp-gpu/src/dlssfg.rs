@@ -1716,9 +1716,19 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
-    if crate::framewarp::active() {
-        // FSR FG takes no distortion field, and this path records no warp.
-        crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
+    static DIRECT_WARP: OnceLock<bool> = OnceLock::new();
+    let direct_warp = generator == Generator::Ngx
+        && *DIRECT_WARP.get_or_init(|| std::env::var("VODKA_DIRECT_NGX_WARP").as_deref() == Ok("1"));
+    // The direct backend does not pass a distortion field to NGX.
+    let warp_path = direct_warp.then(|| crate::framewarp::generation_path(true)).flatten();
+    if crate::framewarp::active() && warp_path.is_none() {
+        use crate::framewarp::WarpState;
+        let state = if direct_warp && crate::framewarp::with_fg_active() {
+            WarpState::FieldRefused
+        } else {
+            WarpState::BlockedByFg
+        };
+        crate::framewarp::note(state);
     }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
@@ -1803,6 +1813,7 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let mut warp = warp_path.map(|_| crate::framewarp::WarpWork::default());
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1813,7 +1824,27 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let target = if feature.is_some() {
+                warp_path.zip(warp.as_mut()).and_then(|(path, work)| {
+                    let guides = crate::framewarp::WarpFrameInputs {
+                        depth: inputs.copies.depth.clone(),
+                        depth_size: inputs.render,
+                        depth_inverted: inputs.depth_inverted,
+                        reset,
+                        view,
+                        consumed: inputs.consumed,
+                    };
+                    crate::framewarp::record_warp(host, list, shown, size, format, &guides, path, work)
+                })
+            } else {
+                None
+            };
+            let source = target.and_then(|_| warp.as_ref().and_then(|work| work.output.as_ref()));
+            let (mut read, mut unread) = if source.is_none() {
+                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
+            } else {
+                Default::default()
+            };
             for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
                 read.extend(there);
@@ -1821,7 +1852,7 @@ pub(crate) fn present(
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            list.CopyResource(&pictures.kept, source.unwrap_or(&shown.texture));
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -1898,6 +1929,10 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    // A rejected recording can still have named resources on the list.
+    if let Some(work) = warp {
+        p.retire(Box::new(work));
+    }
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
