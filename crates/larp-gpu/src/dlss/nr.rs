@@ -1400,6 +1400,7 @@ fn evaluate(
             }
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
+                crate::cardmem::arm_early_post_nr_memory();
                 tracing::info!(
                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
                     depth = ?frame_region(&frame, false),
