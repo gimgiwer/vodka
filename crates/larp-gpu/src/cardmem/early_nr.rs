@@ -1,5 +1,7 @@
-//! Low-rate probe for the first 30 s of title frames after the first NR
-//! evaluation succeeds. Does not sample a stall with no title frames.
+//! Low-rate probe after the first successful NR evaluation. Setting
+//! `LARP_NR_EARLY_MEM_PROBE=1` samples title frames for <30 s, at most
+//! once a second; `90` samples for <90 s, at most once every two seconds.
+//! Neither mode samples a stall with no title frames.
 mod early_nr_clock;
 
 use std::sync::atomic::Ordering;
@@ -11,8 +13,8 @@ static GATE: early_nr_clock::Gate = early_nr_clock::Gate::new();
 
 pub(in crate::cardmem) fn arm_after_first_nr() {
     // The existing first-success log's Once is the sole caller.
-    if std::env::var_os("LARP_NR_EARLY_MEM_PROBE").is_some_and(|v| v == "1") {
-        GATE.arm(Instant::now());
+    if let Some(policy) = early_nr_clock::Policy::of(std::env::var_os("LARP_NR_EARLY_MEM_PROBE").as_deref()) {
+        GATE.arm(Instant::now(), policy);
     }
 }
 
