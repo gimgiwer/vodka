@@ -406,6 +406,8 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed, force_info);
+    #[cfg(feature = "rt-positions-probe")]
+    crate::rt::positions_prefix_log();
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

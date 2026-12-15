@@ -426,6 +426,29 @@ impl Runs {
     }
 }
 
+/// Demand observed since this whole pool was created, regardless of frees.
+#[cfg(feature = "rt-positions-probe")]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+struct PositionsPrefix {
+    highest_end_bytes: u64,
+    position_copy_no_fit: u64,
+    instance_array_no_fit: u64,
+}
+
+#[cfg(feature = "rt-positions-probe")]
+impl PositionsPrefix {
+    fn record(&mut self, at: Option<u64>, len: u64, array: bool) {
+        if let Some(at) = at {
+            // The allocator returned a fit within the pool; it already
+            // split the free interval at this same end.
+            self.highest_end_bytes = self.highest_end_bytes.max(at + len);
+        } else {
+            let refused = if array { &mut self.instance_array_no_fit } else { &mut self.position_copy_no_fit };
+            *refused = refused.saturating_add(1);
+        }
+    }
+}
+
 /// The pool's ranges: free ones by offset, and what is in use (for the report).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Pool {
@@ -440,12 +463,18 @@ struct Pool {
     triangles: u64,
     arrays: u64,
     array_bytes: u64,
+    /// None for reserved pools: getting a free offset isn't proof that its
+    /// sparse backing was mapped, so don't include those provisional ranges.
+    #[cfg(feature = "rt-positions-probe")]
+    prefix: Option<PositionsPrefix>,
 }
 
 impl Pool {
     fn new(size: u64, sparse: Option<Arc<Sparse>>) -> Pool {
         Pool {
             size,
+            #[cfg(feature = "rt-positions-probe")]
+            prefix: sparse.is_none().then(PositionsPrefix::default),
             sparse,
             free: Runs::new(size),
             used: 0,
@@ -460,7 +489,12 @@ impl Pool {
 
     /// The first free range of `len` bytes (a multiple of 16).
     fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
-        let at = self.free.take(len)?;
+        let at = self.free.take(len);
+        #[cfg(feature = "rt-positions-probe")]
+        if let Some(prefix) = self.prefix.as_mut() {
+            prefix.record(at, len, array);
+        }
+        let at = at?;
         self.used += len;
         self.most = self.most.max(self.used);
         if array {
@@ -490,6 +524,116 @@ impl Pool {
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// Copy coherent book figures under a nonblocking lock; release it before
+/// tracing. Not a heap residency query or a list of live GPU addresses.
+#[cfg(feature = "rt-positions-probe")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Printed as a structured field.
+enum PositionsPrefixSample {
+    NotReady,
+    HardwareOff,
+    PoolUnavailable,
+    Busy,
+    Poisoned,
+    ReservedUnsupported { capacity_bytes: u64 },
+    Whole {
+        capacity_bytes: u64,
+        highest_end_bytes: u64,
+        live_bytes_now: u64,
+        live_bytes_process_high: u64,
+        position_copy_no_fit: u64,
+        instance_array_no_fit: u64,
+    },
+}
+
+#[cfg(feature = "rt-positions-probe")]
+fn positions_prefix_snapshot() -> PositionsPrefixSample {
+    use PositionsPrefixSample::*;
+    if made().is_none() {
+        return NotReady;
+    }
+    if off() {
+        return HardwareOff;
+    }
+    match POOL.try_lock() {
+        Ok(g) => {
+            let Some(p) = g.as_ref() else { return PoolUnavailable };
+            let Some(prefix) = p.prefix else {
+                return ReservedUnsupported { capacity_bytes: p.size };
+            };
+            Whole {
+                capacity_bytes: p.size,
+                highest_end_bytes: prefix.highest_end_bytes,
+                live_bytes_now: p.used,
+                live_bytes_process_high: p.most,
+                position_copy_no_fit: prefix.position_copy_no_fit,
+                instance_array_no_fit: prefix.instance_array_no_fit,
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => Busy,
+        Err(std::sync::TryLockError::Poisoned(_)) => Poisoned,
+    }
+}
+
+/// The existing memory-log cadence (including LARP_MEM_LOG=1).
+#[cfg(feature = "rt-positions-probe")]
+pub(crate) fn positions_prefix_log() {
+    tracing::info!(
+        rt_positions_prefix = ?positions_prefix_snapshot(),
+        "RT positions prefix: process-lifetime allocator facts, not board residency",
+    );
+}
+
+#[cfg(all(test, feature = "rt-positions-probe"))]
+mod positions_prefix_tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+
+    #[test]
+    fn original_ranges_keep_their_offsets_and_prefix_is_not_live_bytes_high() {
+        let mut p = Pool::new(192, None);
+        // A pool on the stack, not the global registry used by Range::drop.
+        let a = ManuallyDrop::new(p.take(32, 1, false).unwrap());
+        let b = ManuallyDrop::new(p.take(48, 0, true).unwrap());
+        let c = ManuallyDrop::new(p.take(32, 1, false).unwrap());
+        assert_eq!((a.at, b.at, c.at), (0, 32, 80));
+        p.give(&b);
+        let d = ManuallyDrop::new(p.take(64, 0, true).unwrap());
+        assert_eq!(d.at, 112);
+        assert_eq!(p.most, 128);
+        p.give(&a);
+        p.give(&c);
+        p.give(&d);
+        assert_eq!(p.used, 0);
+        assert_eq!(p.prefix.unwrap().highest_end_bytes, 176);
+        assert_eq!(Pool::new(192, None).prefix.unwrap(), PositionsPrefix::default());
+    }
+
+    #[test]
+    fn counts_refused_kinds_without_advancing_the_prefix_or_disturbing_fit() {
+        let mut p = Pool::new(128, None);
+        let a = ManuallyDrop::new(p.take(32, 1, false).unwrap());
+        let b = ManuallyDrop::new(p.take(32, 0, true).unwrap());
+        let c = ManuallyDrop::new(p.take(32, 1, false).unwrap());
+        p.give(&b); // 64 free bytes in two 32-byte runs.
+        assert!(p.take(48, 1, false).is_none());
+        assert!(p.take(48, 0, true).is_none());
+        assert_eq!(p.used, 64);
+        assert_eq!(p.prefix, Some(PositionsPrefix {
+            highest_end_bytes: 96, position_copy_no_fit: 1, instance_array_no_fit: 1,
+        }));
+        let replacement = ManuallyDrop::new(p.take(32, 0, true).unwrap());
+        assert_eq!(replacement.at, 32);
+        p.give(&replacement);
+        p.give(&a);
+        p.give(&c);
+        assert_eq!(p.used, 0);
+        assert_eq!(p.prefix.unwrap().highest_end_bytes, 96);
+        assert_eq!(p.prefix.unwrap().position_copy_no_fit, 1);
+        assert_eq!(p.prefix.unwrap().instance_array_no_fit, 1);
+    }
+}
 
 /// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
 /// reserved pool's lock, `crate::sparse`, is taken after this one, never before).

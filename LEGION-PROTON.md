@@ -40,4 +40,6 @@ rustc --edition=2024 -O tools/copy-queue.rs -o "$out/copy-queue"
 
 To include the optional Early-mip byte envelope, add `--features larp-gpu/early-mip-probe` to the Cargo build command and run with `LARP_NR_EARLY_MEM_PROBE=90` (or `=1`). It counts known allocator piece bytes booked between successful speculative creation and the first mip drain (or object drop), not resident bytes or VRAM savings. The process high can predate NR and captures short peaks that the sampled current value can miss. The sampling interval does not measure when a mip became visible.
 
+To inspect whole RT positions pools, add `--features larp-gpu/rt-positions-probe` to the Cargo build command and run with `LARP_MEM_LOG=1`. The report shows the highest booked end offset since pool creation, live bytes and allocation misses; it does not cover sparse backing or measure VRAM residency. It does not establish a safe smaller pool size.
+
 Use the same scene and logging settings when comparing reports. Keep raw logs private and review report contents before sharing.
