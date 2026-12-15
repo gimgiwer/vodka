@@ -28,6 +28,7 @@ use crate::pipeline::host::{HostPipeline, RectMode};
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
+mod attachment_probe;
 mod water;
 
 /// A missing copy may have a defined fallback. A refused upload must
@@ -5974,6 +5975,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        if !compute {
+            attachment_probe::note(self, p);
         }
         true
     }

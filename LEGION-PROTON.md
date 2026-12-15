@@ -42,4 +42,6 @@ To include the optional Early-mip byte envelope, add `--features larp-gpu/early-
 
 To inspect whole RT positions pools, add `--features larp-gpu/rt-positions-probe` to the Cargo build command and run with `LARP_MEM_LOG=1`. The report shows the highest booked end offset since pool creation, live bytes and allocation misses; it does not cover sparse backing or measure VRAM residency. It does not establish a safe smaller pool size.
 
+Set `LARP_PASS_ATTACHMENT_PROBE=1` to log bounded attachment metadata for two specific mesh/pixel shader pairs. Optionally set `LARP_PASS_ATTACHMENT_FIRST_FRAME` to a nonnegative title-frame hint to begin sampling later. The probe describes recorded bindings and whole resources, not exact view subresources, draw execution, or gameplay phase. It records no resource contents.
+
 Use the same scene and logging settings when comparing reports. Keep raw logs private and review report contents before sharing.

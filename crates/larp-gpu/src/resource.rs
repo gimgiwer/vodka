@@ -1636,6 +1636,21 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
+/// Metadata of an already made host texture. The pin must outlive the
+/// OnceLock read and GetDesc; neither operation initializes or marks a use.
+pub(crate) fn existing_attachment_desc(
+    held: &Held,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    let r = resource(held.get());
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let made = r.host.made.get()?;
+    // SAFETY: Held retains the live title resource, so Drop cannot take
+    // made out of its OnceLock during this call.
+    Some(unsafe { made.0.texture.GetDesc() })
+}
+
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(feature = "diagnostics")]
