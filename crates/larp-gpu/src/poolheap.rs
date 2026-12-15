@@ -1198,6 +1198,25 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
+/// Process-lifetime events only; independently sampled, not an atomic census.
+/// No resource addresses, byte estimates, or terminal fallback decisions.
+#[cfg(feature = "alias-event-probe")]
+pub(crate) fn report_events() {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
+    tracing::info!(
+        layouts_made = c[LAID_OUT],
+        texture_placement_found = c[PLACED_TEXTURES],
+        buffer_placement_found = c[PLACED_BUFFERS],
+        member_missing = c[LATE],
+        description_unlike = c[UNLIKE],
+        placement_refused = c[REFUSED],
+        more_tiles_or_hold_refused = c[MORE_TILES],
+        layout_pages_busy = c[BUSY],
+        heap_refused = c[NO_HEAP],
+        "alias placement: cumulative event counters, not live bytes"
+    );
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {

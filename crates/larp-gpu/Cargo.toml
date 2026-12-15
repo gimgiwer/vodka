@@ -42,6 +42,8 @@ diagnostics = []
 early-mip-probe = []
 # Passive process-lifetime prefix and no-fit counts for the whole RT positions buffer.
 rt-positions-probe = []
+# Expose already-accounted alias placement events at the memory-report cadence.
+alias-event-probe = []
 # Opt-in recording and standalone execution of supported compute workloads.
 replay = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

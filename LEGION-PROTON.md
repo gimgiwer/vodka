@@ -44,4 +44,6 @@ To inspect whole RT positions pools, add `--features larp-gpu/rt-positions-probe
 
 Set `LARP_PASS_ATTACHMENT_PROBE=1` to log bounded attachment metadata for two specific mesh/pixel shader pairs. Optionally set `LARP_PASS_ATTACHMENT_FIRST_FRAME` to a nonnegative title-frame hint to begin sampling later. The probe describes recorded bindings and whole resources, not exact view subresources, draw execution, or gameplay phase. It records no resource contents.
 
+Build with `--features larp-gpu/alias-event-probe` and run with `LARP_MEM_LOG=1` to report existing alias-placement event counters. The cumulative counters include placement lookups and refusals, not unique resources, completed fallbacks, resident bytes, or reclaimable VRAM. The probe does not change placement.
+
 Use the same scene and logging settings when comparing reports. Keep raw logs private and review report contents before sharing.

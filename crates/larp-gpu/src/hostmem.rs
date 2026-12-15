@@ -408,6 +408,10 @@ pub(crate) fn second() {
     line(groups, passed, force_info);
     #[cfg(feature = "rt-positions-probe")]
     crate::rt::positions_prefix_log();
+    #[cfg(feature = "alias-event-probe")]
+    if force_info {
+        crate::poolheap::report_events();
+    }
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
