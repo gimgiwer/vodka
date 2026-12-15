@@ -15,6 +15,12 @@ linux_path() {
 }
 
 wine_path() {
+    local prefix=${WINEPREFIX:-} relative
+    if [[ -n $prefix && $1 == "$prefix/drive_c/"* ]]; then
+        relative=${1#"$prefix/drive_c"}
+        printf 'C:%s\n' "${relative//\//\\}"
+        return
+    fi
     printf 'Z:%s\n' "${1//\//\\}"
 }
 
