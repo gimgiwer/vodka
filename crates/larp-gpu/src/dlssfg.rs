@@ -1180,15 +1180,23 @@ struct Pictures {
     over_for: Vec<(u64, u32, i32)>,
 }
 
-/// What FSR's context is made for: one is made again when any of it
-/// changes.
+/// Include the backend so a switch cannot reuse an old feature or refusal.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
+    generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]).
     flags: u32,
+}
+
+/// A failing generator logs once, independently of other backends.
+fn first_evaluation_failure(
+    said: &[AtomicBool; Generator::BOTH.len()],
+    generator: Generator,
+) -> bool {
+    !said[generator.index()].swap(true, Relaxed)
 }
 
 /// A generator's feature, and what it was made for.
@@ -1510,8 +1518,8 @@ impl Presenting {
     }
 }
 
-/// Makes FSR's context for `made`.
-fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, generator: Generator) -> Option<Feature> {
+/// Makes the direct feature selected by `made`.
+fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the context takes of the card is in no pool of the account:
@@ -1522,7 +1530,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, generator: Generat
         }
     };
     memory("right before the frame generation feature is made");
-    if generator == Generator::Ngx {
+    if made.generator == Generator::Ngx {
         let feature = make_ngx(list, picture, render);
         memory("right after the frame generation feature is made");
         let feature = feature?;
@@ -1775,6 +1783,7 @@ pub(crate) fn present(
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
+        generator,
         picture,
         render: inputs.render,
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
@@ -1796,7 +1805,7 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(list, wanted, generator).map(Arc::new));
+            made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -1911,8 +1920,9 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-            if !SAID[generator.index()].swap(true, Relaxed) {
+            static SAID: [AtomicBool; Generator::BOTH.len()] =
+                [const { AtomicBool::new(false) }; Generator::BOTH.len()];
+            if first_evaluation_failure(&SAID, generator) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
                     generator.name()
@@ -2572,7 +2582,34 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status,
+        recent_presents,
+    };
+
+    #[test]
+    fn evaluation_failure_is_reported_once_for_each_backend() {
+        let said = [const { AtomicBool::new(false) }; super::Generator::BOTH.len()];
+        for generator in super::Generator::BOTH {
+            assert!(super::first_evaluation_failure(&said, generator));
+            assert!(!super::first_evaluation_failure(&said, generator));
+        }
+    }
+
+    #[test]
+    fn backend_switch_invalidates_direct_feature_key() {
+        let fsr = super::Made {
+            generator: super::Generator::Fsr,
+            picture: (1664, 936, 28),
+            render: [1104, 624],
+            flags: 0,
+        };
+        let ngx = super::Made {
+            generator: super::Generator::Ngx,
+            ..fsr
+        };
+        assert_ne!(fsr, ngx);
+    }
 
     #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {
