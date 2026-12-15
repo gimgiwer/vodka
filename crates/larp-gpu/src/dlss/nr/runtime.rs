@@ -466,14 +466,28 @@ fn signed_copies<T>(
     Ok(copies)
 }
 
+fn candidate(vendor: u32, wine: bool, name: &str, wine_opt_in: bool) -> Option<Card> {
+    if !wine {
+        return card(vendor, false, name);
+    }
+    // Keep the experiment to GeForce Blackwell's signed NGX path.
+    if !wine_opt_in || !name.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("GeForce")) {
+        return None;
+    }
+    card(vendor, false, name).filter(|card| *card == Card::Blackwell)
+}
+
 fn discover(host: &Host) -> Result<Selection, &'static str> {
     let desc = host
         .nr_adapter()
         .ok_or("Cannot identify the selected GPU")?;
-    let card = card(
+    let wine = crate::host::on_wine();
+    let opt_in = wine && std::env::var("VODKA_WINE_NR").as_deref() == Ok("1");
+    let card = candidate(
         desc.VendorId,
-        crate::host::on_wine(),
+        wine,
         &String::from_utf16_lossy(&desc.Description),
+        opt_in,
     )
     .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
@@ -644,6 +658,19 @@ impl<Owner> Drop for Feature<Owner> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wine_trial_admits_only_opted_in_geforce_blackwell() {
+        let choose = super::candidate;
+        let rtx50 = "NVIDIA GeForce RTX 5060 Laptop GPU";
+        assert_eq!(choose(0x10de, true, rtx50, false), None);
+        assert_eq!(choose(0x10de, true, rtx50, true), Some(super::Card::Blackwell));
+        assert_eq!(choose(0x10de, true, "GeForce RTX 4090", true), None);
+        assert_eq!(choose(0x1002, true, rtx50, true), None);
+        for name in [rtx50, "GeForce RTX 4090", "RTX PRO 6000 Blackwell Workstation Edition"] {
+            assert_eq!(choose(0x10de, false, name, false), super::card(0x10de, false, name));
+        }
+    }
+
     use super::*;
 
     #[test]
