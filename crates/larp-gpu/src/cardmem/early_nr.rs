@@ -30,6 +30,14 @@ fn sample(ticket: early_nr_clock::Ticket) {
     // has been released. These are adjacent snapshots, not transactions.
     let groups = crate::host::host().and_then(|host| host.video_memory_groups());
     let a = crate::hostmem::now();
+    // Read existing counters without resetting them. The window gauge is
+    // requested logical bytes (it can include in-progress allocation); the
+    // others are lifetime events and scratch bytes requested at creation.
+    // These are neither physical resident bytes nor NVIDIA VA-map events.
+    let [window_live, window_made, window_spill_for_room, window_shader_writes] =
+        crate::shadow::MAPPED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [scratch_made, scratch_bytes] =
+        crate::host::SCRATCH_ON_CARD.each_ref().map(|n| n.load(Ordering::Relaxed));
     let asked = super::ASKED.load(Ordering::Relaxed);
     let effective = groups.map(|[local, _]| if asked == 0 { local[0] } else { local[0].min(asked) });
     let mb = |bytes: u64| bytes >> 20;
@@ -58,6 +66,13 @@ fn sample(ticket: early_nr_clock::Ticket) {
         tracked_card_textures_mib = pool(Pool::Textures, card),
         tracked_card_streamed_mib = pool(Pool::Streamed, card),
         tracked_card_fg_mib = pool(Pool::FrameGen, card),
+        d3d12_options16_gpu_upload_usable = ?crate::host::cached_card_mapped_supported(),
+        gpu_upload_window_live_logical_bytes = window_live,
+        gpu_upload_window_created_lifetime = window_made,
+        gpu_upload_window_room_spills_lifetime = window_spill_for_room,
+        gpu_upload_window_shader_write_declarations_lifetime = window_shader_writes,
+        gpu_upload_scratch_created_lifetime = scratch_made,
+        gpu_upload_scratch_requested_bytes_lifetime = scratch_bytes,
         "early post-NR memory sample; DXGI process and layer accounting, not NVML or dedicated NGX bytes",
     );
 }

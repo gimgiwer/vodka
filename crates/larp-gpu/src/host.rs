@@ -3666,6 +3666,16 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The cached OPTIONS16 check used to select the explicit GPU_UPLOAD path.
+static CARD_MAPPED_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+/// Reads the existing capability decision without initiating a device query
+/// or waiting for it. `None` means it is not cached; a failed check counts
+/// as unsupported, as it does for the allocation path.
+pub(crate) fn cached_card_mapped_supported() -> Option<bool> {
+    CARD_MAPPED_SUPPORTED.get().copied()
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
@@ -17031,8 +17041,7 @@ impl Host {
     }
 
     pub(crate) fn card_mapped_supported(&self) -> bool {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
+        *CARD_MAPPED_SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
