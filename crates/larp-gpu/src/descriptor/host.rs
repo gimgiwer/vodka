@@ -4709,14 +4709,11 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
-    let mut desc = srv_desc(&words);
-    // SAFETY: the hosted texture stays live through descriptor construction.
-    let shape = unsafe { texture.GetDesc() };
-    if !fits(&shape, Some(&mut desc.Format), false, &[]) || !in_texture_desc(&shape, &view_words(&desc), 4, false) {
+    let Some(desc) = event_srv_desc(texture, &words) else {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
-    }
+    };
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     crate::residency::settle(texture);
@@ -4725,6 +4722,64 @@ fn make_event_found(
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     let shape = srv_desc_shape(Some(&desc), Some(texture));
     Some((Some(texture.clone()), hosted, shape))
+}
+
+/// Preview and publication must use the same normalized descriptor.
+fn event_srv_desc(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mut desc = srv_desc(words);
+    // SAFETY: the hosted texture stays live through descriptor construction.
+    let shape = unsafe { texture.GetDesc() };
+    (fits(&shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(&shape, &view_words(&desc), 4, false))
+        .then_some(desc)
+}
+
+/// Has vkd3d-proton construct the image view before the title slot can show
+/// it. It caches the view by description on this live texture. Nothing on
+/// the GPU can read the scratch slot; real publication still owns its ref
+/// and retires the old ref through the existing HostHeap paths.
+pub(crate) fn preview_event_srv(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
+    use crate::texevents::ViewAge;
+    if hosted.view_age(words) != ViewAge::Unprepared {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let Some((texture, desc)) = hosted.texture(by).and_then(|t| Some((t, event_srv_desc(t, words)?))) else {
+        hosted.note_view_age(words, ViewAge::NoView);
+        return;
+    };
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 heaps are free-threaded; writes are serialized below.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if hosted.view_age(words) != ViewAge::Unprepared {
+        return;
+    }
+    if scratch.is_none() {
+        // SAFETY: one non-shader-visible SRV slot on the live device.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        match heap {
+            Ok(heap) => *scratch = Some(Scratch(heap)),
+            Err(error) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(%error, "view age: scratch SRV heap was not created; slots will wait"));
+                return;
+            }
+        }
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else { return };
+    // SAFETY: a live texture and the scratch heap's only slot, under its lock.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart()) };
+    // Sample after creation. A submission started during creation is also
+    // included conservatively in the view's wait.
+    hosted.note_view_age(words, ViewAge::Made(crate::host::started()));
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

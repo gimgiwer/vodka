@@ -463,6 +463,10 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// Per-resource and per-exact view words; relocation starts empty.
+    viewed: Mutex<Vec<([u32; 10], ViewAge)>>,
+    /// The placement's initial view for background preview.
+    first_view: OnceLock<[u32; 10]>,
     /// The heap of the layer's pools its texture was placed in
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
     /// its own, or not made yet). (LarpCity PR #5691.)
@@ -689,6 +693,8 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             heap: AtomicU64::new(0),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         }
@@ -749,6 +755,8 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: self.rest,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             heap: AtomicU64::new(heap),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
@@ -917,6 +925,77 @@ impl Hosted {
     fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
         sent != 0 && crate::host::finished() + 1 >= sent
+    }
+
+    pub(crate) fn view_age(&self, words: &[u32; 10]) -> ViewAge {
+        find_view_age(&lock(&self.viewed), words)
+    }
+
+    pub(crate) fn note_view_age(&self, words: &[u32; 10], note: ViewAge) {
+        note_view_age(&mut lock(&self.viewed), words, note);
+        if matches!(note, ViewAge::Made(_)) {
+            VIEW_AGE_COUNTS[0].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A note about an SRV of one Hosted texture, not the age of its upload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewAge {
+    /// A preview has not happened yet, failed, or prepared different words.
+    Unprepared,
+    /// GPU submissions through (and including) this serial must finish.
+    Made(u64),
+    /// The real SRV path will also make no view for these words/resource.
+    NoView,
+}
+
+impl ViewAge {
+    fn can_publish(self, finished: u64) -> bool {
+        match self {
+            Self::Unprepared => false,
+            Self::Made(started) => finished >= started,
+            Self::NoView => true,
+        }
+    }
+
+    fn should_retry(self, finished: u64) -> bool {
+        // The next drain retries an unprepared candidate, but cannot
+        // publish it until it has successfully prepared this exact view.
+        self == Self::Unprepared || self.can_publish(finished)
+    }
+}
+
+fn find_view_age(viewed: &[([u32; 10], ViewAge)], words: &[u32; 10]) -> ViewAge {
+    viewed.iter().find(|(w, _)| w == words).map_or(ViewAge::Unprepared, |&(_, note)| note)
+}
+
+fn note_view_age(viewed: &mut Vec<([u32; 10], ViewAge)>, words: &[u32; 10], note: ViewAge) {
+    match viewed.iter_mut().find(|(w, _)| w == words) {
+        None => viewed.push((*words, note)),
+        Some((_, was @ (ViewAge::Unprepared | ViewAge::NoView))) => *was = note,
+        Some((_, ViewAge::Made(_))) => {}
+    }
+}
+
+fn view_age_enabled_value(wine: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    wine && value.is_some_and(|v| v == "1")
+}
+
+fn view_age_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        view_age_enabled_value(crate::host::on_wine(), std::env::var_os("LARP_VIEW_AGE").as_deref())
+    })
+}
+
+static VIEW_AGE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn view_age_line() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if view_age_enabled() && CALLS.fetch_add(1, Relaxed) % 60 == 0 {
+        let [prepared, held, unknown, published] = VIEW_AGE_COUNTS.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(prepared, held, unknown, published, "view age: streamed SRV previews, fenced waits, unprepared waits, aged publication decisions");
     }
 }
 
@@ -1203,7 +1282,8 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
-    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+    let by = if by_drain { Maker::Drain } else { Maker::Thread };
+    if late.hosted.texture(by).is_none() {
         if matches!(*late.state(), Bytes::Reading) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
@@ -1218,6 +1298,11 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
             }
         }
         return Bytes::Read(None, 0);
+    }
+    if view_age_enabled()
+        && let Some(words) = late.hosted.first_view.get()
+    {
+        crate::descriptor::host::preview_event_srv(&late.hosted, words, by);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
@@ -2088,6 +2173,12 @@ pub(crate) fn placed(view: &View) {
             }
         }
         // Under the registry's lock: the queue's order is the registry's.
+        if view_age_enabled()
+            && let Ok((found, words)) = find(r, view).texture
+            && Arc::ptr_eq(&found, &hosted)
+        {
+            let _ = hosted.first_view.set(words);
+        }
         let late = Late::new(hosted, shape, address, ReadBy::Either);
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         let shards = texture_shards();
@@ -2408,6 +2499,7 @@ struct Held {
     /// `made` has for it) and the texture that record shows.
     key: u64,
     hosted: Arc<Hosted>,
+    wait: SlotWait,
     /// Submissions started and the frame when the hold began.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     started: u64,
@@ -2418,6 +2510,24 @@ struct Held {
     /// It showed nothing when the hold began: its making once the copy
     /// runs first is its flip, as the others' is.
     nothing: bool,
+}
+
+/// Keep the old upload policy and the new view fence independent; an
+/// unrelated slot that never waited for upload only waits for its SRV age.
+#[derive(Clone, Copy)]
+struct SlotWait {
+    upload: bool,
+    view: Option<ViewAge>,
+}
+
+impl SlotWait {
+    fn is_held(self) -> bool {
+        self.upload || self.view.is_some()
+    }
+
+    fn should_retry(self, finished: u64, uploaded: impl FnOnce() -> bool) -> bool {
+        (!self.upload || uploaded()) && self.view.is_none_or(|v| v.should_retry(finished))
+    }
 }
 
 impl Held {
@@ -2653,6 +2763,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    let age = view_age_enabled();
+    if age
+        && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
+    {
+        crate::descriptor::host::preview_event_srv(&hosted, &words, Maker::Slot);
+    }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2730,14 +2846,34 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
-        if !keep {
+        let view_wait = if age
+            && let Ok((hosted, words)) = &texture.texture
+        {
+            // Judge the actual texture/words under the registry lock; an
+            // exchange after preview cannot inherit its previous age.
+            let age = hosted.view_age(words);
+            if age.can_publish(crate::host::finished()) {
+                if matches!(age, ViewAge::Made(_)) {
+                    VIEW_AGE_COUNTS[3].fetch_add(1, Relaxed);
+                }
+                None
+            } else {
+                let i = if age == ViewAge::Unprepared { 2 } else { 1 };
+                VIEW_AGE_COUNTS[i].fetch_add(1, Relaxed);
+                Some(age)
+            }
+        } else {
+            None
+        };
+        let wait =
+            SlotWait { upload: early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING), view: view_wait };
+        if !wait.is_held() {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        (texture, Ok((new, class, early, wait, diag)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, class, early, keep, diag) = match found {
+    let (new, class, early, wait, diag) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -2756,14 +2892,14 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             return Hold::Make(None, texture);
         }
     };
-    if keep {
+    if wait.is_held() {
         let held = held.get_or_insert_with(self::held);
         match held.get_mut(&handle) {
             Some(h) => {
                 if !Arc::ptr_eq(&h.hosted, &new) {
                     add(HELD_NEWER, 1);
                 }
-                (h.key, h.hosted, h.due) = (key, new, false);
+                (h.key, h.hosted, h.wait, h.due) = (key, new, wait, false);
                 h.nothing &= class == SHOWED_NOTHING;
             }
             None => {
@@ -2772,6 +2908,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                     Held {
                         key,
                         hosted: new,
+                        wait,
                         started: crate::host::started(),
                         frame: crate::frame::current(),
                         due: false,
@@ -2855,20 +2992,25 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
         && (big[6] >> shift).max(1) == small[6]
 }
 
-/// The held slots whose texture's copy now runs before every list that can
-/// read them, or whose texture left the registry, marked due: the drain
+/// Held slots whose upload ordering and view age now allow a retry, or
+/// whose texture left the registry, marked due: the drain
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+        let finished = crate::host::finished();
+        due.extend(
+            held.iter_mut()
+                .filter(|(_, h)| {
+                    h.hosted.left.load(Relaxed) || h.wait.should_retry(finished, || h.hosted.copied_before_any_reader())
+                })
+                .map(|(&handle, h)| {
+                    h.due = true;
+                    handle
+                }),
+        );
     }
     due
 }
@@ -6355,6 +6497,63 @@ mod registry_tests {
         registry.forget_slot(1);
         assert!(!registry.by_address.contains_key(&8192));
         assert_eq!(registry.by_handle.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod view_age_tests {
+    use super::{SlotWait, ViewAge, find_view_age, note_view_age, view_age_enabled_value};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_an_explicit_wine_opt_in_changes_publication() {
+        assert!(!view_age_enabled_value(true, None));
+        assert!(!view_age_enabled_value(true, Some(OsStr::new("0"))));
+        assert!(!view_age_enabled_value(true, Some(OsStr::new("on"))));
+        assert!(view_age_enabled_value(true, Some(OsStr::new("1"))));
+        assert!(!view_age_enabled_value(false, Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn fences_are_inclusive_and_unprepared_views_retry_without_publication() {
+        assert!(!ViewAge::Made(5).can_publish(4));
+        assert!(ViewAge::Made(5).can_publish(5));
+        assert!(ViewAge::Made(0).can_publish(0));
+        assert!(ViewAge::Unprepared.should_retry(0));
+        assert!(!ViewAge::Unprepared.can_publish(u64::MAX));
+        assert!(ViewAge::NoView.can_publish(0));
+    }
+
+    #[test]
+    fn the_first_view_stamp_belongs_to_exact_words_of_this_resource() {
+        let original = [1; 10];
+        let mut changed_mip = original;
+        changed_mip[4] = 2;
+        let mut first = Vec::new();
+        let other_resource = Vec::new();
+        note_view_age(&mut first, &original, ViewAge::NoView);
+        note_view_age(&mut first, &original, ViewAge::Made(7));
+        note_view_age(&mut first, &original, ViewAge::Made(12));
+        note_view_age(&mut first, &original, ViewAge::NoView);
+        assert_eq!(find_view_age(&first, &original), ViewAge::Made(7));
+        assert_eq!(find_view_age(&first, &changed_mip), ViewAge::Unprepared);
+        assert_eq!(find_view_age(&other_resource, &original), ViewAge::Unprepared);
+    }
+
+    #[test]
+    fn upload_and_view_fences_gate_only_the_slots_that_wait_on_them() {
+        let both = SlotWait { upload: true, view: Some(ViewAge::Made(9)) };
+        assert!(both.is_held());
+        assert!(!both.should_retry(8, || true));
+        assert!(!both.should_retry(9, || false));
+        assert!(both.should_retry(9, || true));
+        let age_only = SlotWait { upload: false, ..both };
+        assert!(!age_only.should_retry(8, || panic!("must not wait for copies")));
+        assert!(age_only.should_retry(9, || panic!("must not wait for copies")));
+        let upload_only = SlotWait { upload: true, view: None };
+        assert!(!upload_only.should_retry(0, || false));
+        assert!(upload_only.should_retry(0, || true));
+        assert!(!SlotWait { upload: false, view: None }.is_held());
     }
 }
 
