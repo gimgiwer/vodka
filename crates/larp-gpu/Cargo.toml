@@ -38,6 +38,8 @@ cc = "1"
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# Passive Early-mip allocation byte envelope (production builds leave it out).
+early-mip-probe = []
 # Opt-in recording and standalone execution of supported compute workloads.
 replay = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

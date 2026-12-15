@@ -426,6 +426,8 @@ const MIP_HANDLE: usize = 3;
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    #[cfg(feature = "early-mip-probe")]
+    early_piece: early_bytes::Charge,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -586,6 +588,14 @@ impl Undrained {
 /// early back past a limit).
 static UNDRAINED: Undrained = Undrained::new();
 
+#[cfg(feature = "early-mip-probe")]
+mod early_bytes;
+
+#[cfg(feature = "early-mip-probe")]
+pub(crate) fn early_undrained_piece_bytes() -> early_bytes::Sample {
+    early_bytes::METER.sample()
+}
+
 /// [`UNDRAINED`]'s now and most.
 pub(crate) fn early_undrained() -> (u64, u64) {
     UNDRAINED.get()
@@ -692,6 +702,8 @@ impl Hosted {
             entries: Default::default(),
             early: Early::new(),
             early_state: Default::default(),
+            #[cfg(feature = "early-mip-probe")]
+            early_piece: Default::default(),
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
@@ -754,6 +766,8 @@ impl Hosted {
             entries: Default::default(),
             early: Early::new(),
             early_state: Default::default(),
+            #[cfg(feature = "early-mip-probe")]
+            early_piece: Default::default(),
             rest: self.rest,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
@@ -822,7 +836,14 @@ impl Hosted {
         if self.made.get().is_some() {
             return MadeEarly::Already;
         }
-        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
+        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || {
+            let made = self.make_texture(Maker::Thread);
+            #[cfg(feature = "early-mip-probe")]
+            if let Some((_, bytes)) = &made {
+                self.early_piece.made(&early_bytes::METER, *bytes);
+            }
+            made
+        });
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture(Maker::Thread);
@@ -844,6 +865,8 @@ impl Hosted {
 
     fn early_drained(&self) {
         self.early_state.drained(&UNDRAINED);
+        #[cfg(feature = "early-mip-probe")]
+        self.early_piece.drained_or_dropped(&early_bytes::METER);
     }
 
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {

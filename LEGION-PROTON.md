@@ -35,4 +35,6 @@ rustc --edition=2024 -O tools/card-times.rs -o "$out/card-times"
 - `copy-slab-summary` reads allocator samples from `LARP_NR_EARLY_MEM_PROBE=90` (or `=1` for the shorter probe). Add `START_MS END_MS` to select an inclusive window relative to the first successful NR evaluation. The accounting remainder is **not** reclaimable VRAM.
 - `card-times` reads `LARP_CARD_TIMES=1` timing reports. Add `UTC_FROM UTC_TO` in ISO 8601 with a `Z` suffix to select whole report intervals. Queues and reported gaps can overlap. A gap tagged as behind a copy queue is **not** a measurement of fence wait time.
 
+To include the optional Early-mip byte envelope, add `--features larp-gpu/early-mip-probe` to the Cargo build command and run with `LARP_NR_EARLY_MEM_PROBE=90` (or `=1`). It counts known allocator piece bytes booked between successful speculative creation and the first mip drain (or object drop), not resident bytes or VRAM savings. The process high can predate NR and captures short peaks that the sampled current value can miss. The sampling interval does not measure when a mip became visible.
+
 Use the same scene and logging settings when comparing reports. Keep raw logs private and review report contents before sharing.

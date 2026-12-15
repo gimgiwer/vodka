@@ -49,9 +49,19 @@ fn sample(ticket: early_nr_clock::Ticket) {
     let pool = |p: Pool, place: Place| mb(a.pools[p as usize][place as usize]);
     let card = Place::Card;
     let pc = Place::Pc;
+    let (early_undrained_objects, early_undrained_objects_process_high) = crate::texevents::early_undrained();
+    #[cfg(feature = "early-mip-probe")]
     tracing::info!(
         seq = ticket.seq,
         elapsed_ms = ticket.elapsed.as_millis() as u64,
+        early_undrained_piece_bytes = ?crate::texevents::early_undrained_piece_bytes(),
+        "early post-NR mip byte envelope (not first demand or residency)",
+    );
+    tracing::info!(
+        seq = ticket.seq,
+        elapsed_ms = ticket.elapsed.as_millis() as u64,
+        early_undrained_objects,
+        early_undrained_objects_process_high,
         dxgi_local_budget_mib = ?groups.map(|x| mb(x[0][0])),
         dxgi_local_used_mib = ?groups.map(|x| mb(x[0][1])),
         dxgi_nonlocal_budget_mib = ?groups.map(|x| mb(x[1][0])),
