@@ -119,6 +119,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::shadow::Shadow;
 
 mod whole_size;
+mod whole_spill;
 
 /// Virtual slot stride. Never changes with committed backing size.
 pub(crate) const LARGE: u64 = 256 << 20;
@@ -147,6 +148,17 @@ fn large_bytes() -> u64 {
         bytes
     })
 }
+/// An opt-in limit on local committed backing for the large piece pool.
+/// The default has no limit; own and sparse buffers do not enter it.
+fn local_whole_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cap = whole_spill::parse_cap(std::env::var("LARP_GEOMETRY_LOCAL_MB").ok().as_deref())?;
+        tracing::info!(local_cap_mib = cap >> 20, "geometry: local whole-pool limit configured (LARP_GEOMETRY_LOCAL_MB; non-sparse only)");
+        Some(cap)
+    })
+}
+
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
@@ -265,6 +277,8 @@ impl Piece {
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
+    /// Charge only local, committed large backing (not sparse, own or L0).
+    local_whole_bytes: u64,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
@@ -427,14 +441,35 @@ impl State {
         } else {
             None
         };
-        let resource = match &sparse {
+        let buffer = match &sparse {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-                Some(s.resource().clone())
+                Some((s.resource().clone(), 0))
             }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            None => {
+                let pool = crate::hostmem::Pool::Geometry;
+                whole_spill::committed(
+                    size,
+                    large,
+                    || {
+                        let (local, cap) = whole_spill::overflow_at(
+                            local_whole_limit(),
+                            size,
+                            || crate::sparse::reserves(crate::sparse::Class::Geometry),
+                            || self.buffers.values().map(|b| b.local_whole_bytes).fold(0, u64::saturating_add),
+                        )?;
+                        // Same CUSTOM/WRITE_BACK/L0 and COMMON+UAV as mem1.
+                        // The CPU mapping is not used: pieces retain GPU ownership
+                        // and the very same staged, fence-ordered upload path.
+                        let (resource, _) = host.shared_buffer(pool, size)?;
+                        tracing::info!(slot, size, local, cap, "geometry: placed overflow in system memory");
+                        Some(resource)
+                    },
+                    || host.uav_buffer(pool, size),
+                )
+            }
         };
-        let Some(resource) = resource else {
+        let Some((resource, local_whole_bytes)) = buffer else {
             add(NO_BUFFER, 1);
             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
             return None;
@@ -455,7 +490,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, whole_size::units_of(size, TAIL, UNIT))]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, local_whole_bytes, slots, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
