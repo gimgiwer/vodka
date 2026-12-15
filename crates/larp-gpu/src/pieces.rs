@@ -26,10 +26,10 @@
 //!   raw-view directory), told apart by a range test ([`holds`]), and a CPU
 //!   access through one faults at once. Each [`LARGE`] bytes of the range
 //!   is a slot: a large buffer's, or one of an own buffer's.
-//! - **The buffers.** Large buffers: buffers on the card of [`LARGE`]
-//!   bytes (one raw-view section, `crate::memory`), which shaders may write
+//! - **The buffers.** Large buffers span one virtual [`LARGE`] slot; their
+//!   backing takes up to that size. Shaders may write those buffers
 //!   (the compute graph's constants are written by programs), made as they
-//!   are needed; pieces take their first [`LARGE`] - [`TAIL`] bytes, so a
+//!   are needed; pieces leave the final [`TAIL`] of the backing unused, so a
 //!   read rounded up past a piece at the end (a constant view's size to
 //!   256, the packed indices' estimate) stays inside the buffer. A piece
 //!   over half of one gets a committed buffer of its own, of its size and
@@ -118,16 +118,35 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
-/// A large buffer's bytes, and a slot of the address range.
+mod whole_size;
+
+/// Virtual slot stride. Never changes with committed backing size.
 pub(crate) const LARGE: u64 = 256 << 20;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
-/// The units of a large buffer pieces may take.
-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
-/// A piece over this many bytes gets a buffer of its own.
-const OWN: u64 = LARGE / 2;
+/// Opt-in backing size for a non-sparse slot (MiB; 8–256).
+/// Keep the default and any sparse path at the virtual slot stride, and
+/// avoid caching a guess before the host exists.
+fn large_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if crate::host::host().is_none() {
+        return LARGE;
+    }
+    *BYTES.get_or_init(|| {
+        let value = std::env::var("LARP_PIECES_WHOLE_MB").ok();
+        let wanted = whole_size::requested_bytes(value.as_deref(), LARGE);
+        let tiled = wanted != LARGE && crate::sparse::reserves(crate::sparse::Class::Geometry);
+        let bytes = whole_size::backing_bytes(wanted, LARGE, tiled);
+        if bytes != LARGE {
+            tracing::info!(mb = bytes >> 20, "pieces: committed backing reduced (LARP_PIECES_WHOLE_MB)");
+        } else if tiled {
+            tracing::info!("pieces: LARP_PIECES_WHOLE_MB ignored on sparse geometry");
+        }
+        bytes
+    })
+}
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
@@ -435,7 +454,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| BTreeMap::from([(0, whole_size::units_of(size, TAIL, UNIT))]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -451,7 +470,8 @@ impl State {
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
+        let backing = large_bytes();
+        if len > whole_size::shared_limit(backing) {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
             return Some((slot, 0, None));
@@ -468,7 +488,7 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
+                let slot = self.new_buffer(1, backing, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 (slot, take_units(free, n)?)
             }

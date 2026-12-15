@@ -189,6 +189,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
     "LARP_COMPACT_TIMING",
+    // Committed geometry backing size leaves pipeline descriptions unchanged.
+    "LARP_PIECES_WHOLE_MB",
     "LARP_GPU_DETILE",
     "LARP_DLSS_KEEP_SR",
     "LARP_DLSS_BIAS_MASK",

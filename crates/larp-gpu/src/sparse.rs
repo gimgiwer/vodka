@@ -256,6 +256,12 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
+/// Whether this device uses reserved buffers for this class. Keep opt-in
+/// changes to committed geometry sizes away from the sparse path.
+pub(crate) fn reserves(class: Class) -> bool {
+    crate::host::host().is_some_and(|host| tier(&host.device) >= class.tier())
+}
+
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
