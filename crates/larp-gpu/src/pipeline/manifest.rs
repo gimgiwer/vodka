@@ -123,6 +123,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_LOG_FILE",
     "LARP_CARD_TIMES",
+    // Copy reports and CPU staging coalescing do not change a PSO.
+    "LARP_COPY_QUEUE_PROBE",
+    "LARP_HEAP_GAP",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
     "LARP_CAPTURE",
@@ -924,6 +927,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
+            "LARP_COPY_QUEUE_PROBE", "LARP_HEAP_GAP",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -991,6 +995,23 @@ mod tests {
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
+    }
+
+    #[test]
+    fn copy_queue_reports_and_heap_gap_share_a_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (gap, probe) in [("2048", "1"), ("4096", "1"), ("4096", "0")] {
+            let mut arm = base.clone();
+            arm.env.extend(blob_env([
+                (OsString::from("LARP_HEAP_GAP"), OsString::from(gap)),
+                (OsString::from("LARP_COPY_QUEUE_PROBE"), OsString::from(probe)),
+            ].into_iter()));
+            let entries = decode(&bytes, &arm.identity()).expect("copy queue controls must not invalidate pipelines");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        assert!(affects_blobs(OsStr::new("LARP_HEAP_GAP_UNKNOWN")));
+        assert!(affects_blobs(OsStr::new("LARP_COPY_QUEUE_PROBE_UNKNOWN")));
     }
 
     #[test]
