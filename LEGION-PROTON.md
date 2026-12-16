@@ -29,6 +29,7 @@ out=$(mktemp -d)
 rustc --edition=2024 -O tools/copy-slab-summary.rs -o "$out/copy-slab-summary"
 rustc --edition=2024 -O tools/card-times.rs -o "$out/card-times"
 rustc --edition=2024 -O tools/copy-queue.rs -o "$out/copy-queue"
+rustc --edition=2024 -O tools/mango-window.rs -o "$out/mango-window"
 "$out/copy-slab-summary" /path/to/your/run.log
 "$out/card-times" /path/to/your/run.log
 "$out/copy-queue" /path/to/your/run.log
@@ -37,6 +38,7 @@ rustc --edition=2024 -O tools/copy-queue.rs -o "$out/copy-queue"
 - `copy-slab-summary` reads allocator samples from `LARP_NR_EARLY_MEM_PROBE=90` (or `=1` for the shorter probe). Add `START_MS END_MS` to select an inclusive window relative to the first successful NR evaluation. The accounting remainder is **not** reclaimable VRAM.
 - `card-times` reads `LARP_CARD_TIMES=1` timing reports. Add `UTC_FROM UTC_TO` in ISO 8601 with a `Z` suffix to select whole report intervals. Queues and reported gaps can overlap. A gap tagged as behind a copy queue is **not** a measurement of fence wait time.
 - `copy-queue` reads the existing copy counters at INFO when `LARP_COPY_QUEUE_PROBE=1` is set. Its copy, list and dependency counts do not measure fence wait time. Add `UTC_FROM UTC_TO` to summarize complete emitted windows. Keep the default 2048-byte `LARP_HEAP_GAP`; a larger gap is not a general speedup. Warm the PSO cache for a fresh executable before comparing runs, then keep the binary, cache and other inputs fixed.
+- `mango-window` reads a completed per-frame MangoHud CSV (`log_interval=0`) and summarizes frame intervals known to be wholly inside a supplied window. Give it independently measured logger-origin bounds: use `--raw` when origins and boundaries share `CLOCK_MONOTONIC_RAW`, or supply Unix bounds and an explicit drift bound. Ambiguous edge rows are reported separately. Filenames are not clock anchors, and these app-present samples do not measure screen refresh or input latency. Run the tool without arguments for its argument order and units.
 
 To include the optional Early-mip byte envelope, add `--features larp-gpu/early-mip-probe` to the Cargo build command and run with `LARP_NR_EARLY_MEM_PROBE=90` (or `=1`). It counts known allocator piece bytes booked between successful speculative creation and the first mip drain (or object drop), not resident bytes or VRAM savings. The process high can predate NR and captures short peaks that the sampled current value can miss. The sampling interval does not measure when a mip became visible.
 
